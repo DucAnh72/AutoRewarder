@@ -103,6 +103,10 @@ class AutoRewarderAPI:
         # Set when the user clicks Stop. Long loops in search_engine and
         # daily_set poll this between iterations and bail out cleanly.
         self._stop_event = threading.Event()
+        # LLM query pool: one bigger LLM call feeds several small batches so
+        # advanced scheduling (1 query per batch) doesn't ask for 1 query at a time.
+        self._query_pool = []
+        self._query_pool_key = None
 
         # Global (app-wide) settings. Per-account data is handled below.
         self.global_settings = GlobalSettingsManager()
@@ -600,6 +604,42 @@ class AutoRewarderAPI:
         self.global_settings.set_close_to_tray(value)
         state = "ON (X → tray)" if value else "OFF (X → quit)"
         self.log(f"Close-to-tray: {state}. Restart to apply.")
+
+    def get_enable_daily_tasks(self):
+        """Return whether Daily Tasks are enabled."""
+        return self.global_settings.get_enable_daily_tasks()
+
+    def set_enable_daily_tasks(self, enabled):
+        """
+        Persist the Daily Tasks toggle.
+
+        Args:
+            enabled (bool): True to enable Daily Tasks, False to disable it.
+
+        Returns:
+            bool: True once the setting is saved.
+        """
+        self.global_settings.set_enable_daily_tasks(enabled)
+        self.log(f"Daily Tasks: {'ON' if enabled else 'OFF'}")
+        return True
+
+    def get_enable_visual_search(self):
+        """Return whether Visual Search is enabled."""
+        return self.global_settings.get_enable_visual_search()
+
+    def set_enable_visual_search(self, enabled):
+        """
+        Persist the Visual Search toggle.
+
+        Args:
+            enabled (bool): True to enable Visual Search, False to disable it.
+
+        Returns:
+            bool: True once the setting is saved.
+        """
+        self.global_settings.set_enable_visual_search(enabled)
+        self.log(f"Visual Search: {'ON' if enabled else 'OFF'}")
+        return True
 
     def get_force_tasks(self):
         """Return the force flags for the daily tasks and the visual search."""
@@ -1938,11 +1978,13 @@ class AutoRewarderAPI:
                 # Fallback if the forced-prompt URL fails.
                 setup_driver.get("https://login.live.com/")
 
-            self.log("""Sign in with the Microsoft account for THIS profile.
-- Enter the email and password yourself; don't pick a suggested account.
-- If Microsoft still auto-connects another account, click the avatar
-  (top-right on Bing) and choose 'Sign in with a different account'.
-- Close the browser when you're done.""")
+            self.log(
+                "Sign in with the Microsoft account for THIS profile.\n"
+                "- Enter the email and password yourself; don't pick a suggested account.\n"
+                "- If Microsoft still auto-connects another account, click the avatar "
+                "(top-right on Bing) and choose 'Sign in with a different account'.\n"
+                "- Close the browser when you're done."
+            )
 
             while len(setup_driver.window_handles) > 0:
                 time.sleep(1)
@@ -2751,9 +2793,20 @@ class AutoRewarderAPI:
             self.log("[ERROR] Daily tasks unavailable for this account.")
             return
 
+        daily_tasks_enabled = self.global_settings.get_enable_daily_tasks()
+        visual_search_enabled = self.global_settings.get_enable_visual_search()
+
+        if not daily_tasks_enabled and not visual_search_enabled:
+            self.log(
+                "Daily Tasks and Visual Search are disabled in Settings. Nothing to run."
+            )
+            return
+
         force = self.global_settings.get_force_tasks()
         daily_done = not self.daily_set.should_perform_daily_set()
-        run_daily_set = not daily_done or force["force_daily_tasks"]
+        run_daily_set = daily_tasks_enabled and (
+            not daily_done or force["force_daily_tasks"]
+        )
 
         self.log("=== Daily tasks and Visual Search only ===")
 
@@ -2787,10 +2840,13 @@ class AutoRewarderAPI:
                 else:
                     self.log("Daily tasks failed. Not marked as done for today.")
             else:
-                self.log(
-                    "Daily tasks already completed today. Skipping. "
-                    "(Enable 'Force daily tasks' in Settings to run them anyway.)"
-                )
+                if daily_tasks_enabled:
+                    self.log(
+                        "Daily Tasks already completed today. Skipping. "
+                        "(Enable 'Force daily tasks' in Settings to run them anyway.)"
+                    )
+                else:
+                    self.log("Daily Tasks disabled in Settings. Skipping.")
                 self._try_scrape_balance()
 
             # Run the visual search even if the Daily Set failed or was skipped.
@@ -2833,19 +2889,49 @@ class AutoRewarderAPI:
                 locale = resolve_search_locale(
                     self.global_settings.get_settings(), self.log
                 )
-                self.log(
-                    f"Generating {count} queries via LLM "
-                    f"({cfg['llm_provider']}, {locale})…"
-                )
-                queries = llm.generate_queries(
-                    count,
+                key = (
+                    self.account_manager.current_id(),
+                    cfg["llm_provider"],
+                    cfg["llm_model"],
+                    cfg["llm_base_url"],
                     locale,
-                    provider=cfg["llm_provider"],
-                    model=cfg["llm_model"],
-                    api_key=cfg["llm_api_key"],
-                    base_url=cfg["llm_base_url"],
-                    logger=self.log,
                 )
+                if key != self._query_pool_key:
+                    self._query_pool, self._query_pool_key = [], key
+                if len(self._query_pool) < count:
+                    recent = []
+                    if self.history is not None:
+                        try:
+                            recent = [
+                                str(r.get("query") or "")
+                                for r in self.history.get_history()[-50:]
+                            ]
+                        except (OSError, ValueError) as e:
+                            self.log(f"[WARNING] Could not read history: {e}")
+                        recent = [q for q in recent if q]
+                    want = max(count, 20)
+                    self.log(
+                        f"Generating {want} queries via LLM "
+                        f"({cfg['llm_provider']}, {locale})…"
+                    )
+                    fresh = llm.generate_queries(
+                        want,
+                        locale,
+                        provider=cfg["llm_provider"],
+                        model=cfg["llm_model"],
+                        api_key=cfg["llm_api_key"],
+                        base_url=cfg["llm_base_url"],
+                        logger=self.log,
+                        avoid=recent[-15:],
+                    )
+                    seen = {q.casefold() for q in self._query_pool + recent}
+                    for q in fresh:
+                        clean_q = q.strip()
+                        if clean_q and clean_q.casefold() not in seen:
+                            seen.add(clean_q.casefold())
+                            self._query_pool.append(clean_q)
+                queries = self._query_pool[:count]
+                self._query_pool = self._query_pool[count:]
                 if not queries:
                     self.log(
                         "[WARNING] LLM generation failed — "
@@ -2895,6 +2981,10 @@ class AutoRewarderAPI:
             bool: True if visual search was performed, False otherwise.
         """
         if self.daily_set is None or self.search_engine is None:
+            return False
+
+        if not self.global_settings.get_enable_visual_search():
+            self.log("Visual Search disabled in Settings. Skipping.")
             return False
 
         force = (
@@ -3080,6 +3170,10 @@ class AutoRewarderAPI:
                 """Run the Daily Set if this phase may and it is still due."""
                 nonlocal ran_daily_set
                 if not do_daily_set or self.daily_set is None:
+                    return
+
+                if not self.global_settings.get_enable_daily_tasks():
+                    self.log("Daily Tasks disabled in Settings. Skipping.")
                     return
 
                 daily_done = not self.daily_set.should_perform_daily_set()
